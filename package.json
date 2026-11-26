@@ -1,0 +1,13 @@
+
+{
+  "name": "salsicha-royale-server",
+  "version": "1.0.0",
+  "description": "Servidor multiplayer do Salsicha Royale 3D",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1"
+  }
+}
