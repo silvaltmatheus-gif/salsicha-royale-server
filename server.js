@@ -4,11 +4,14 @@ const crypto = require('crypto');
 const { Server } = require('socket.io');
 
 const MAX = 8;        // jogadores por sala
+// modos em time: quantos times e quantos em cada um
+const TEAMS = { '4x4': { n: 2, size: 4 }, duo: { n: 4, size: 2 } };
 const MIN_START = 2;  // mínimo para o dono iniciar (mude para 8 se quiser só sala cheia)
 
 // ---------- presentes do ADM (emblemas, correio, moedas, ban) ----------
 // A senha fica na variável de ambiente ADM_KEY (no Render: Environment). Nunca escreva a senha aqui.
 const ADM_KEY = process.env.ADM_KEY || '';
+const SESSION_DAYS = 30;
 const EMBS = ['real', 'team', 'pro'];
 const gifts = new Map(); // id -> { cmd, delivered }   (fica na memória; o jogo do ADM reenvia se precisar)
 let fails = { t: 0, n: 0 };
@@ -17,9 +20,17 @@ const uidOk = v => typeof v === 'string' && /^\d{9}$/.test(v);
 const qty = v => (Number.isFinite(v) && v > 0 ? Math.min(1000000, Math.floor(v)) : 0);
 const cut = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
 
-function sameKey(v) {
-  const a = Buffer.from(String(v || '')), b = Buffer.from(ADM_KEY);
+function same(x, y) {
+  const a = Buffer.from(String(x || '')), b = Buffer.from(String(y));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// a sessão do Dono é assinada com a senha: não dá para falsificar, e trocar a senha derruba todas
+const sign = exp => crypto.createHmac('sha256', ADM_KEY).update('dono|' + exp).digest('hex');
+const newToken = () => { const exp = Date.now() + SESSION_DAYS * 864e5; return exp + '.' + sign(exp); };
+function tokenOk(t) {
+  const [exp, mac] = String(t || '').split('.');
+  return Number(exp) > Date.now() && same(mac, sign(Number(exp)));
 }
 
 function clean(c) {
@@ -34,7 +45,7 @@ function clean(c) {
     if (qty(w.coin)) rw.coin = qty(w.coin);
     if (qty(w.gem)) rw.gem = qty(w.gem);
     if (EMBS.includes(w.emb)) rw.emb = w.emb;
-    for (const k of ['frm', 'wsk', 'code']) if (cut(w[k], 24)) rw[k] = cut(w[k], 24);
+    for (const k of ['frm', 'wsk']) if (cut(w[k], 24)) rw[k] = cut(w[k], 24);
     o.mail = { id: cut(m.id, 24).replace(/[^a-z0-9]/gi, ''), t: cut(m.t, 40).replace(/[<>&"]/g, ''),
       b: cut(m.b, 300).replace(/[<>&"]/g, ''), ts: o.ts, rw };
   }
@@ -43,7 +54,7 @@ function clean(c) {
 
 function answer(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Adm-Key', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    'Access-Control-Allow-Headers': 'Content-Type, X-Adm-Key, X-Adm-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
   res.end(JSON.stringify(data));
 }
 
@@ -55,7 +66,7 @@ function body(req, res, fn) {
 
 function api(req, res) {
   const url = new URL(req.url, 'http://x');
-  if (!['/adm/give', '/inbox', '/inbox/ack'].includes(url.pathname)) return false;
+  if (!['/adm/login', '/adm/check', '/adm/give', '/inbox', '/inbox/ack'].includes(url.pathname)) return false;
   if (req.method === 'OPTIONS') { answer(res, 200, {}); return true; }
 
   // o jogo de cada jogador pergunta se tem algo para ele
@@ -75,12 +86,27 @@ function api(req, res) {
     });
     return true;
   }
-  // só quem tem a senha pode dar coisas
-  if (url.pathname === '/adm/give' && req.method === 'POST') {
-    if (!ADM_KEY) { answer(res, 503, { ok: false, error: 'Crie a variável ADM_KEY no servidor.' }); return true; }
+  // ---------- conta do Dono ----------
+  if (url.pathname.startsWith('/adm/') && ADM_KEY.length < 8) {
+    answer(res, 503, { ok: false, error: 'Crie a variável ADM_KEY no servidor, com pelo menos 8 caracteres.' });
+    return true;
+  }
+  if (url.pathname === '/adm/login' && req.method === 'POST') {
     if (Date.now() - fails.t > 60000) fails = { t: Date.now(), n: 0 };
     if (fails.n >= 10) { answer(res, 429, { ok: false, error: 'Muitas senhas erradas. Espere 1 minuto.' }); return true; }
-    if (!sameKey(req.headers['x-adm-key'])) { fails.n++; answer(res, 401, { ok: false, error: 'Senha errada.' }); return true; }
+    // a senha vem codificada para aceitar acentos
+    let key = '';
+    try { key = decodeURIComponent(req.headers['x-adm-key'] || ''); } catch (e) {}
+    if (!same(key, ADM_KEY)) { fails.n++; answer(res, 401, { ok: false, error: 'Senha errada.' }); return true; }
+    answer(res, 200, { ok: true, token: newToken() });
+    return true;
+  }
+  if (url.pathname.startsWith('/adm/') && !tokenOk(req.headers['x-adm-token'])) {
+    answer(res, 401, { ok: false, error: 'Sessão expirada. Entre de novo na conta de Dono.' });
+    return true;
+  }
+  if (url.pathname === '/adm/check' && req.method === 'GET') { answer(res, 200, { ok: true }); return true; }
+  if (url.pathname === '/adm/give' && req.method === 'POST') {
     body(req, res, m => {
       const c = clean(m);
       if (!c) return answer(res, 400, { ok: false, error: 'UID inválido.' });
@@ -129,7 +155,9 @@ function newRoom(opts) {
 }
 
 function enter(socket, r, data) {
-  const team = teamSize(r, 0) <= teamSize(r, 1) ? 0 : 1;
+  const t = TEAMS[r.mode] || { n: 2 };
+  let team = 0;
+  for (let i = 1; i < t.n; i++) if (teamSize(r, i) < teamSize(r, team)) team = i;
   const player = { id: socket.id, name: text(data.name, 'Jogador').slice(0, 12), skin: text(data.skin, 'Soldado'), team,
     uid: uidOk(data.uid) ? data.uid : '', emb: EMBS.includes(data.emb) ? data.emb : '' };
   r.players.set(socket.id, player);
@@ -156,10 +184,17 @@ function leave(socket) {
 function checkEnd(r) {
   if (!r.fought || r.over) return;
   const alive = [...r.players.values()].filter(p => !p.dead);
-  const sides = r.mode === '4x4' ? new Set(alive.map(p => p.team)).size : alive.length;
+  const sides = TEAMS[r.mode] ? new Set(alive.map(p => p.team)).size : alive.length;
   if (sides > 1) return;
   r.over = true;
   io.to(r.id).emit('matchOver', { winners: alive.map(p => p.id) });
+}
+
+// só aceita imagem pequena e texto curto
+function cape(c) {
+  if (!c || typeof c !== 'object') return null;
+  const img = typeof c.img === 'string' && c.img.length <= 7800 && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/=]+$/.test(c.img) ? c.img : '';
+  return { img, s: cut(c.s, 8).replace(/[<>&"]/g, ''), cor: /^#[0-9a-f]{6}$/i.test(c.cor) ? c.cor : '#eef1f8' };
 }
 
 // limite de mensagens por segundo de cada jogador
@@ -183,7 +218,7 @@ io.on('connection', socket => {
   socket.on('createRoom', (data, ack) => {
     data = data || {};
     leave(socket);
-    const r = newRoom({ private: true, mode: data.mode === '4x4' ? '4x4' : 'solo', league: data.league });
+    const r = newRoom({ private: true, mode: Object.keys(TEAMS).includes(data.mode) ? data.mode : 'solo', league: data.league });
     enter(socket, r, data);
     reply(ack, { ok: true, room: state(r) });
   });
@@ -204,9 +239,10 @@ io.on('connection', socket => {
 
   socket.on('changeTeam', (data, ack) => {
     const r = rooms.get(socket.data.room), t = data && data.team;
-    if (!r || r.started || (t !== 0 && t !== 1)) return reply(ack, { ok: false, error: 'Não dá para trocar agora.' });
+    const m = r && (TEAMS[r.mode] || TEAMS['4x4']);
+    if (!r || r.started || !Number.isInteger(t) || t < 0 || t >= m.n) return reply(ack, { ok: false, error: 'Não dá para trocar agora.' });
     const p = r.players.get(socket.id);
-    if (p.team !== t && teamSize(r, t) >= 4) return reply(ack, { ok: false, error: 'Time cheio.' });
+    if (p.team !== t && teamSize(r, t) >= m.size) return reply(ack, { ok: false, error: 'Time cheio.' });
     p.team = t;
     reply(ack, { ok: true });
     update(r);
@@ -222,11 +258,23 @@ io.on('connection', socket => {
     reply(ack, { ok: true });
   });
 
+  // o dono troca dois jogadores de time (com a sala cheia é o único jeito de juntar uma dupla)
+  socket.on('swapPlayers', (data, ack) => {
+    const r = rooms.get(socket.data.room);
+    if (!r || !r.private || r.started || r.host !== socket.id) return reply(ack, { ok: false, error: 'Só o dono pode trocar.' });
+    const a = data && r.players.get(data.a), b = data && r.players.get(data.b);
+    if (!a || !b) return reply(ack, { ok: false, error: 'Jogador não encontrado.' });
+    [a.team, b.team] = [b.team, a.team];
+    reply(ack, { ok: true });
+    update(r);
+  });
+
   socket.on('startMatch', (data, ack) => {
     const r = rooms.get(socket.data.room);
     if (!r || !r.private || r.host !== socket.id || r.started) return reply(ack, { ok: false, error: 'Só o dono pode iniciar.' });
     if (r.players.size < MIN_START) return reply(ack, { ok: false, error: 'Faltam jogadores.' });
-    if (r.mode === '4x4' && (!teamSize(r, 0) || !teamSize(r, 1))) return reply(ack, { ok: false, error: 'Os dois times precisam ter jogadores.' });
+    if (TEAMS[r.mode] && new Set([...r.players.values()].map(p => p.team)).size < 2)
+      return reply(ack, { ok: false, error: 'Precisa de jogadores em pelo menos dois times.' });
     r.started = true;
     reply(ack, { ok: true });
     io.to(r.id).emit('matchFound', state(r));
@@ -251,7 +299,7 @@ io.on('connection', socket => {
     if (!r || !m || r.over || (r.private && !r.started) || !limit(socket, 'hits', 60)) return;
     const p = r.players.get(socket.id), t = r.players.get(m.id);
     if (!p || !t || p === t || t.dead) return;
-    if (r.mode === '4x4' && p.team === t.team) return;
+    if (TEAMS[r.mode] && p.team === t.team) return;
     const d = Number(m.d);
     if (!(d > 0)) return;
     t.lastBy = p.id;
@@ -277,6 +325,19 @@ io.on('connection', socket => {
     const k = p.lastBy && Date.now() - p.lastAt < 20000 ? r.players.get(p.lastBy) : null;
     io.to(r.id).emit('playerKilled', { id: p.id, name: p.name, by: k ? k.id : null, byName: k ? k.name : null });
     checkEnd(r);
+  });
+
+  // capa com a logo da equipe: guarda a de cada jogador e mostra para a sala
+  socket.on('capa', m => {
+    const r = rooms.get(socket.data.room);
+    if (!r || !limit(socket, 'capas', 3)) return;
+    const c = cape(m && m.c);
+    socket.data.capa = c;
+    socket.to(r.id).emit('capa', { id: socket.id, c });
+    for (const id of r.players.keys()) {
+      const other = id !== socket.id && io.sockets.sockets.get(id);
+      if (other && other.data.capa) socket.emit('capa', { id, c: other.data.capa });
+    }
   });
 
   socket.on('leaveRoom', () => leave(socket));
