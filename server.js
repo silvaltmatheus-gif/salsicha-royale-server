@@ -831,7 +831,7 @@ io.on('connection', socket => {
     if (!p || now - (socket.data.last || 0) < 30) return;
     socket.data.last = now;
     Object.assign(p, { x: num(m.x), y: num(m.y), z: num(m.z), yaw: num(m.yaw),
-      name: text(m.name, p.name).slice(0, 12), skin: text(m.skin, p.skin),
+      name: text(m.name, p.name).slice(0, 12), skin: text(m.skin, p.skin), cm: m.cm ? 1 : 0,
       w: Number.isInteger(m.w) && m.w >= -1 && m.w < 64 ? m.w : -1,
       dn: m.dn ? 1 : 0, st: Number.isInteger(m.st) && m.st >= 0 && m.st <= 2 ? m.st : 0, hl: Number.isInteger(m.hl) && m.hl >= 0 && m.hl <= 3 ? m.hl : 0, emb: EMB_SALA.includes(m.emb) && (m.emb !== 'dono' || p.dono) ? m.emb : '' });
     socket.to(r.id).volatile.emit('playerMoved', p);
@@ -982,6 +982,17 @@ io.on('connection', socket => {
     const p = r.players.get(socket.id), t = typeof m.id === 'string' ? r.players.get(m.id) : null;
     if (!p || !t || p === t || p.dead || t.dead || p.team !== t.team || !perto(p, t, 70)) return;
     io.to(t.id).emit('healed', { by: p.id, a: 25 });
+  });
+
+  // Eletroterapia (Dra. Íris): 3 de vida por segundo no aliado ligado, até 50 m, sem acumular
+  socket.on('vinculo', m => {
+    const r = rooms.get(socket.data.room);
+    if (!r || !m || r.over || !TEAMS[r.mode] || !limit(socket, 'vincs', 3)) return;
+    const p = r.players.get(socket.id), t = typeof m.id === 'string' ? r.players.get(m.id) : null, now = Date.now();
+    if (!p || !t || p === t || p.dead || t.dead || p.team !== t.team || !perto(p, t, 52)) return;
+    if (now - (socket.data.vinc || 0) < 900 || now - (t.vincAt || 0) < 900) return;
+    socket.data.vinc = t.vincAt = now;
+    io.to(t.id).emit('vinculado', { by: p.id });
   });
 
   // gelo (parede) colocado por um jogador: avisa os outros da sala
