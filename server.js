@@ -308,10 +308,83 @@ function rankTop(m, uid) {
   return { top: L.slice(0, 50).map((x, n) => ({ pos: n + 1, uid: x.uid, nm: x.nm, k: x.k })), total: L.length, me: i >= 0 ? { pos: i + 1, k: L[i].k } : null };
 }
 
+// ---------- perfil por ID: guarda o perfil que cada jogo publica ----------
+// Fica em perfis.json (PERFIS_FILE). No Render grátis o disco some a cada deploy, mas cada jogo
+// republica o próprio perfil ao abrir, então a lista se recompõe sozinha.
+const PERFIS = new Map();
+const PERFIS_MAX = 20000;
+const PERFIS_FILE = process.env.PERFIS_FILE || require('path').join(__dirname, 'perfis.json');
+try {
+  const o = JSON.parse(require('fs').readFileSync(PERFIS_FILE, 'utf8'));
+  for (const k of Object.keys(o)) if (uidOk(k) && o[k] && o[k].snap) PERFIS.set(k, o[k]);
+} catch (e) {}
+let perfT = null;
+function perfSalva() {
+  if (perfT) return;
+  perfT = setTimeout(() => {
+    perfT = null;
+    try { const o = {}; PERFIS.forEach((v, k) => { o[k] = v; }); require('fs').writeFile(PERFIS_FILE, JSON.stringify(o), () => {}); } catch (e) {}
+  }, 4000);
+}
+function perfLimpa(uid, s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+  let t; try { t = JSON.stringify(s); } catch (e) { return null; }
+  if (!t || t.length > 150000) return null;
+  const o = JSON.parse(t);
+  o.uid = uid;
+  o.nm = typeof o.nm === 'string' ? o.nm.replace(/[<>&"]/g, '').slice(0, 24) : 'Jogador';
+  delete o.bot;
+  if (o.emb !== undefined && !EMBS.includes(o.emb)) o.emb = '';
+  if (Array.isArray(o.embs)) o.embs = o.embs.filter(e => EMBS.includes(e));
+  return o;
+}
+const perfTaxa = new Map();
+function perfLimite(ip, max) {
+  const n = Date.now(), q = perfTaxa.get(ip);
+  if (!q || n - q.t > 60000) { perfTaxa.set(ip, { n: 1, t: n }); return true; }
+  return ++q.n <= max;
+}
+setInterval(() => { const n = Date.now(); perfTaxa.forEach((q, k) => { if (n - q.t > 120000) perfTaxa.delete(k); }); }, 60000).unref();
+const ipDe = req => String(req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress) || '').split(',')[0].trim();
+
 function api(req, res) {
   const url = new URL(req.url, 'http://x');
-  if (!['/adm/login', '/adm/check', '/adm/give', '/adm/live/code', '/adm/live/revoke', '/adm/live/log', '/live/status', '/live/give', '/live/code', '/dupla/send', '/dupla/box', '/pres/ping', '/pres/get', '/rank/report', '/rank/top', '/inbox', '/inbox/ack'].includes(url.pathname) && !url.pathname.startsWith('/guilda/')) return false;
+  if (!['/adm/login', '/adm/check', '/adm/give', '/adm/live/code', '/adm/live/revoke', '/adm/live/log', '/live/status', '/live/give', '/live/code', '/dupla/send', '/dupla/box', '/pres/ping', '/pres/get', '/rank/report', '/rank/top', '/inbox', '/inbox/ack', '/profile', '/profile/save'].includes(url.pathname) && !url.pathname.startsWith('/guilda/')) return false;
   if (req.method === 'OPTIONS') { answer(res, 200, {}); return true; }
+
+  // ---------- perfil por ID (ver o perfil de qualquer jogador sem entrar na sala) ----------
+  if (url.pathname === '/profile' && req.method === 'GET') {
+    const ip = ipDe(req);
+    if (!perfLimite(ip, 90)) { answer(res, 429, { ok: false, error: 'Calma, muitos pedidos.' }); return true; }
+    const uid = url.searchParams.get('uid') || '';
+    if (!uidOk(uid)) { answer(res, 400, { ok: false, error: 'UID inválido.' }); return true; }
+    const p = PERFIS.get(uid);
+    if (!p) { answer(res, 404, { ok: false, error: 'Perfil não encontrado.' }); return true; }
+    answer(res, 200, { ok: true, profile: p.snap, t: p.t });
+    return true;
+  }
+  if (url.pathname === '/profile/save' && req.method === 'POST') {
+    const ip = ipDe(req);
+    if (!perfLimite(ip, 30)) { answer(res, 429, { ok: false, error: 'Calma, muitos pedidos.' }); return true; }
+    let t = '', grande = false;
+    req.on('data', d => { t += d; if (t.length > 200000) { grande = true; req.destroy(); } });
+    req.on('end', () => {
+      if (grande) return;
+      let m; try { m = JSON.parse(t || '{}'); } catch (e) { return answer(res, 400, { ok: false, error: 'Pedido inválido.' }); }
+      if (!m || !uidOk(m.uid)) return answer(res, 400, { ok: false, error: 'UID inválido.' });
+      const snap = perfLimpa(m.uid, m.snap);
+      if (!snap) return answer(res, 400, { ok: false, error: 'Perfil inválido.' });
+      if (!PERFIS.has(m.uid) && PERFIS.size >= PERFIS_MAX) {
+        let velho = null, vt = Infinity;
+        PERFIS.forEach((v, k) => { if (v.t < vt) { vt = v.t; velho = k; } });
+        if (velho) PERFIS.delete(velho);
+      }
+      PERFIS.set(m.uid, { snap, t: Date.now() });
+      perfSalva();
+      answer(res, 200, { ok: true });
+    });
+    return true;
+  }
 
   if (url.pathname === '/rank/report' && req.method === 'POST') {
     body(req, res, m => {
